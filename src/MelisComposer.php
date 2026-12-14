@@ -33,15 +33,52 @@ class MelisComposer
     public function getComposer()
     {
         if (is_null($this->composer)) {
-            // required by composer factory but not used to parse local repositories
-            if (!isset($_ENV['COMPOSER_HOME'])) {
-                putenv("COMPOSER_HOME=/tmp");
-            }
+            // COMPOSER_HOME comes from the real environment, with a per-user 0700
+            // directory as fallback; plugins are disabled — this consumer only reads
+            // the local repository and needs none.
+            static::ensureComposerHome();
             $factory = new Factory();
-            $this->setComposer($factory->createComposer(new NullIO()));
+            $this->setComposer($factory->createComposer(new NullIO(), null, true));
         }
 
         return $this->composer;
+    }
+
+    /**
+     * Makes sure COMPOSER_HOME is set without ever pointing it at a directory
+     * another local user may control. The home only has to exist for Composer's
+     * bootstrap; when the environment provides none, a private per-user
+     * directory under the system temp dir is created (0700) and used.
+     *
+     * @return string the effective COMPOSER_HOME
+     * @throws \RuntimeException when the fallback directory cannot be trusted
+     */
+    public static function ensureComposerHome()
+    {
+        $home = getenv('COMPOSER_HOME');
+        if ($home !== false && $home !== '') {
+            return $home;
+        }
+
+        $uid = function_exists('posix_geteuid') ? posix_geteuid() : getmyuid();
+        $home = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'melis-composer-home-' . $uid;
+
+        if (!is_dir($home)) {
+            @mkdir($home, 0700, true);
+        }
+
+        // mkdir above fails silently when the path already exists: the directory
+        // must belong to the current user.
+        if (!is_dir($home)
+            || (function_exists('posix_geteuid') && false !== ($owner = @fileowner($home)) && $owner !== $uid)) {
+            throw new \RuntimeException(
+                'Refusing to use ' . $home . ' as COMPOSER_HOME: directory is missing or owned by another user.'
+            );
+        }
+
+        putenv('COMPOSER_HOME=' . $home);
+
+        return $home;
     }
 
     /**
@@ -88,19 +125,26 @@ class MelisComposer
      */
     public function getInstalledPackages()
     {
-        if (!$this->packages) {
+        // Cache the parsed installed.json across ALL instances.
+        // MelisModulesService creates a fresh MelisComposer on nearly every call, so the former
+        // per-instance ($this->packages) cache never helped — installed.json (~300 KB) was
+        // re-read and re-decoded several times PER asset request (dozens per page). A process-wide
+        // static makes it read-and-decode once per request.
+        static $cache = null;
 
+        if ($cache === null) {
             $docRoot = $_SERVER['DOCUMENT_ROOT'] ? $_SERVER['DOCUMENT_ROOT'].'/../' : './';
 
             $installedPackagesJson = $docRoot.'vendor/composer/installed.json';
-            $this->packages = (array) \Laminas\Json\Json::decode(file_get_contents($installedPackagesJson));
+            $cache = (array) \Laminas\Json\Json::decode(file_get_contents($installedPackagesJson));
 
             // forward compatibility for composer v2 installed.json
-            if (isset($this->packages['packages'])) {
-                $this->packages = $this->packages['packages'];
+            if (isset($cache['packages'])) {
+                $cache = $cache['packages'];
             }
-
         }
+
+        $this->packages = $cache;
 
         return $this->packages;
     }
